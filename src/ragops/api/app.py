@@ -20,7 +20,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
 from ragops.api.middleware import RequestLoggingMiddleware
-from ragops.api.routes import health, query, feedback, auth, admin, company
+from ragops.api.routes import health, query, feedback, auth, admin, company, mcp_bridge
 from ragops.core.config import get_settings
 from ragops.core.logging import setup_logging, get_logger
 from ragops.storage.database import init_db
@@ -174,6 +174,7 @@ def create_app() -> FastAPI:
     app.include_router(feedback.router, prefix="/api/v1")
     app.include_router(admin.router, prefix="/api/v1")
     app.include_router(company.router, prefix="/api/v1")
+    app.include_router(mcp_bridge.router, prefix="/api/v1")
 
     # --- Static Assets (Preserved Original Web UI) ---
     static_dir = Path(__file__).resolve().parent / "static"

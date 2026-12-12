@@ -73,6 +73,60 @@ class RAGPipeline:
         self._query_intel = query_intelligence or QueryIntelligenceEngine(embedding_provider=self._retriever._embeddings)
         self._intent_router = IntentRouter()
 
+    def _try_mcp_live_enrichment(self, query: str) -> tuple[str, list[str], list[dict[str, str]]] | None:
+        """Fetch live data from the hosted MCP server when enabled and relevant.
+
+        Returns (formatted_context, tools_called, web_sources) or None if skipped/unavailable.
+        """
+        import os
+        if os.getenv("MCP_AUTO_ENRICH", "true").strip().lower() not in ("1", "true", "yes"):
+            return None
+
+        mcp_url = os.getenv("MCP_SERVER_URL", "http://127.0.0.1:8080/mcp").strip()
+        if not mcp_url:
+            return None
+
+        q_lower = (query or "").lower()
+        try:
+            from ragops.tools.mcp_client import call_remote_mcp_tool_sync
+
+            # 1. Support / Jira ticket inquiries
+            if any(k in q_lower for k in ("support ticket", "open ticket", "jira ticket", "tickets")):
+                res = call_remote_mcp_tool_sync("list_support_tickets", {"status": "ALL"}, server_url=mcp_url)
+                content = res.get("content") or {}
+                tickets = content.get("tickets") or []
+                if tickets:
+                    lines = [
+                        f"- [{t.get('ticket_id')}] ({t.get('status')}, {t.get('priority')}): {t.get('title')} — {t.get('description')}"
+                        for t in tickets[:10]
+                    ]
+                    return ("\n".join(lines), ["list_support_tickets"], [])
+
+            # 2. Live web lookup for current/latest/general queries
+            res = call_remote_mcp_tool_sync(
+                "fetch_latest_web_info",
+                {"query": query, "max_results": 4},
+                server_url=mcp_url,
+                timeout_sec=10.0,
+            )
+            content = res.get("content") or {}
+            items = content.get("results") or []
+            if not items:
+                return None
+
+            lines = []
+            sources = []
+            for i, item in enumerate(items, 1):
+                title = item.get("title", "Web Result")
+                url = item.get("url", "")
+                snippet = item.get("snippet", "")
+                lines.append(f"[Live Source {i}] {title} ({url})\n{snippet}")
+                sources.append({"title": title, "url": url, "snippet": snippet})
+            return ("\n\n".join(lines), ["fetch_latest_web_info"], sources)
+        except Exception as mcp_err:
+            logger.debug("mcp_live_enrichment_skipped", error=str(mcp_err))
+            return None
+
 
     def _get_suggested_questions(self) -> list[str]:
         """Generate 3 relevant sample questions from actual indexed documents or categories."""
@@ -361,9 +415,70 @@ class RAGPipeline:
         # Strict Relevance Quality Gate:
         # Evaluate calibrated relevance score of retrieved context.
         # If the highest chunk score is below threshold (0.10 / 10%) and it's not a collection inventory query:
-        # Strictly abstain! Never send irrelevant chunks (e.g. 0% or 5%) to LLM, and never trigger random web search tool hallucinations!
+        # Check hosted MCP live tools when query asks for latest/live info or general knowledge, otherwise abstain!
         max_chunk_score = max((float(getattr(c, "score", 0.0)) for c in retrieved_context.chunks), default=0.0)
         has_sufficient_relevance = (len(retrieved_context.chunks) > 0 and max_chunk_score >= 0.10) or is_collection_query
+
+        q_lower = request.query.lower()
+        wants_live_mcp = any(
+            kw in q_lower
+            for kw in ("latest", "recent", "current", "today", "news", "live", "2026", "support ticket", "jira ticket", "open ticket")
+        )
+
+        # If user explicitly asks for latest/live info or tickets, enrich via hosted MCP even if KB had partial matches
+        if wants_live_mcp:
+            mcp_data = self._try_mcp_live_enrichment(request.query)
+            if mcp_data:
+                live_text, tools_called, web_sources = mcp_data
+                logger.info("answering_with_live_mcp_data", tools=tools_called, query=request.query[:80])
+                try:
+                    kb_excerpt = ""
+                    if has_sufficient_relevance and retrieved_context.chunks:
+                        kb_excerpt = "\n\n=== BEGIN LOCAL KB DATA ===\n" + "\n".join(
+                            f"- {c.metadata.get('source', 'doc')}: {c.text[:400]}" for c in retrieved_context.chunks[:2]
+                        ) + "\n=== END LOCAL KB DATA ==="
+                    live_prompt = (
+                        f"Answer the user's question using the LIVE MCP DATA below (and LOCAL KB DATA if present). "
+                        f"Cite URLs or ticket IDs accurately.\n\n"
+                        f"=== BEGIN LIVE MCP DATA ===\n{live_text}\n=== END LIVE MCP DATA ==="
+                        f"{kb_excerpt}\n\nQuestion: {request.query}"
+                    )
+                    live_resp = self._llm_client.generate(
+                        system_prompt="You are RAGOps AI connected to live enterprise MCP tools. Ground your answer strictly in the provided live data.",
+                        user_prompt=live_prompt,
+                        max_tokens=1024,
+                    )
+                    src_note = ""
+                    if web_sources:
+                        src_note = "\n\n**Live MCP Sources:**\n" + "\n".join(
+                            f"- [{s['title']}]({s['url']})" for s in web_sources if s.get("url")
+                        )
+                    full_answer = live_resp.text.strip() + src_note
+                    est_in = max(10, len(live_prompt) // 4)
+                    est_out = max(20, len(full_answer) // 4)
+                    return RAGResponse(
+                        query=request.query,
+                        answer=full_answer,
+                        sources=[],
+                        trace_id=trace_id,
+                        intent=routed_intent.intent,
+                        metadata={
+                            "retrieval_method": "mcp_live_enrichment",
+                            "mcp_used": True,
+                            "mcp_tools_called": tools_called,
+                            "model": getattr(self._llm_client, "model_name", "ollama"),
+                            "input_tokens": est_in,
+                            "output_tokens": est_out,
+                            "total_tokens": est_in + est_out,
+                            "cost_usd": 0.0,
+                            "session_id": request.session_id or "",
+                            "intent": routed_intent.intent,
+                            "scope": "live_mcp",
+                            "abstention": False,
+                        },
+                    )
+                except Exception as mcp_llm_err:
+                    logger.warning("mcp_live_generation_failed", error=str(mcp_llm_err))
 
         if not has_sufficient_relevance:
             from ragops.core.config import get_settings
@@ -372,6 +487,50 @@ class RAGPipeline:
             if getattr(settings, "allow_general_knowledge", True) and routed_intent.intent == "general_question":
                 logger.info("answering_from_general_knowledge", query=request.query[:80])
                 try:
+                    mcp_data = self._try_mcp_live_enrichment(request.query)
+                    if mcp_data:
+                        live_text, tools_called, web_sources = mcp_data
+                        gen_prompt = (
+                            f"Answer the following question using the LIVE MCP DATA below. "
+                            f"Cite relevant URLs when helpful.\n\n"
+                            f"=== BEGIN LIVE MCP DATA ===\n{live_text}\n=== END LIVE MCP DATA ===\n\n"
+                            f"Question: {request.query}"
+                        )
+                        gen_resp = self._llm_client.generate(
+                            system_prompt="You are a helpful AI assistant enhanced with live MCP web search.",
+                            user_prompt=gen_prompt,
+                            max_tokens=1024,
+                        )
+                        src_note = ""
+                        if web_sources:
+                            src_note = "\n\n**Live MCP Sources:**\n" + "\n".join(
+                                f"- [{s['title']}]({s['url']})" for s in web_sources if s.get("url")
+                            )
+                        full_answer = gen_resp.text.strip() + src_note
+                        est_in = max(10, len(gen_prompt) // 4)
+                        est_out = max(20, len(full_answer) // 4)
+                        return RAGResponse(
+                            query=request.query,
+                            answer=full_answer,
+                            sources=[],
+                            trace_id=trace_id,
+                            intent="general_question",
+                            metadata={
+                                "retrieval_method": "mcp_live_general_knowledge",
+                                "mcp_used": True,
+                                "mcp_tools_called": tools_called,
+                                "model": getattr(self._llm_client, "model_name", "groq"),
+                                "input_tokens": est_in,
+                                "output_tokens": est_out,
+                                "total_tokens": est_in + est_out,
+                                "cost_usd": 0.0,
+                                "session_id": request.session_id or "",
+                                "intent": "general_question",
+                                "scope": "live_mcp",
+                                "abstention": False,
+                            },
+                        )
+
                     gen_prompt = (
                         f"Answer the following question clearly and directly based on general technical/world knowledge.\n\n"
                         f"Question: {request.query}\n\n"
@@ -395,6 +554,7 @@ class RAGPipeline:
                         intent="general_question",
                         metadata={
                             "retrieval_method": "general_knowledge_fallback",
+                            "mcp_used": False,
                             "model": getattr(self._llm_client, "model_name", "groq"),
                             "input_tokens": est_in,
                             "output_tokens": est_out,

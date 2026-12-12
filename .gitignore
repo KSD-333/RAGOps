@@ -58,5 +58,6 @@ uv.lock
 
 Info.txt
 HOW_IT_WORKS_AND_OPERATIONS_GUIDE.md
+deepdive.md
 *.log
 memurai-log.txt
