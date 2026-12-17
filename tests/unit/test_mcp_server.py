@@ -101,6 +101,10 @@ def test_ingest_document_path_traversal_blocked(mcp_tools):
     assert res2["status"] == "error"
     assert "Path traversal detected" in res2["error"] or "Access denied" in res2["error"]
 
+    res3 = ingest_fn(r"..\..\Windows\System32\calc.exe")
+    assert res3["status"] == "error"
+    assert "Path traversal detected" in res3["error"] or "Access denied" in res3["error"]
+
 
 def test_ingest_document_not_found(mcp_tools):
     ingest_fn = mcp_tools["ingest_document"]
