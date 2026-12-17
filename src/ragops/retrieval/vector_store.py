@@ -98,7 +98,11 @@ class InMemoryVectorStore:
         return len(chunks)
 
     def search(
-        self, query_embedding: QueryEmbedding, top_k: int = 10
+        self,
+        query_embedding: QueryEmbedding,
+        top_k: int = 10,
+        where: dict[str, Any] | None = None,
+        doc_type: str | None = None,
     ) -> list[VectorSearchResult]:
         if not self._chunks:
             return []
@@ -106,11 +110,12 @@ class InMemoryVectorStore:
         q_vec = np.array(query_embedding.vector, dtype=float)
         q_norm = np.linalg.norm(q_vec) or 1.0
 
+        filters: dict[str, Any] = dict(where) if where else {}
+        if doc_type:
+            filters["doc_type"] = doc_type.strip().lower()
+
         results: list[VectorSearchResult] = []
         for chunk_id, echunk in self._chunks.items():
-            doc_vec = np.array(echunk.embedding, dtype=float)
-            doc_norm = np.linalg.norm(doc_vec) or 1.0
-            similarity = float(np.dot(q_vec, doc_vec) / (q_norm * doc_norm))
             meta = {
                 "document_id": echunk.chunk.document_id,
                 "source": echunk.chunk.source,
@@ -119,6 +124,12 @@ class InMemoryVectorStore:
                 "embedding_model": echunk.embedding_model,
                 **echunk.chunk.metadata,
             }
+            if filters and any(str(meta.get(k, "")).lower() != str(v).lower() for k, v in filters.items()):
+                continue
+
+            doc_vec = np.array(echunk.embedding, dtype=float)
+            doc_norm = np.linalg.norm(doc_vec) or 1.0
+            similarity = float(np.dot(q_vec, doc_vec) / (q_norm * doc_norm))
             results.append(
                 VectorSearchResult(
                     chunk_id=chunk_id,
