@@ -9,7 +9,7 @@ It does NOT generate answers.
 from __future__ import annotations
 
 import math
-from typing import Protocol
+from typing import Any, Protocol
 
 from ragops.core.config import get_settings
 from ragops.core.logging import get_logger
