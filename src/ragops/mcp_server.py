@@ -7,7 +7,7 @@ Claude Desktop or any MCP client can integrate directly with this server.
 from __future__ import annotations
 
 import sys
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from ragops.core.logging import get_logger
@@ -134,10 +134,12 @@ def create_mcp_server() -> Any:
             path: Relative or absolute path to a document located in 'data/raw/'.
         """
         raw_dir = Path("data/raw").resolve()
-        input_path = Path(path)
+        input_path = Path(path.replace("\\", "/"))
 
         if input_path.is_absolute():
             resolved = input_path.resolve()
+        elif PureWindowsPath(path).is_absolute():
+            resolved = (raw_dir.parent / input_path).resolve()
         else:
             # If the user used '..' or path contains parent references, resolve directly from cwd
             if ".." in input_path.parts:

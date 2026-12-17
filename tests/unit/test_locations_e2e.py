@@ -3,6 +3,7 @@
 import pytest
 from ragops.rag.pipeline import RAGPipeline
 from ragops.core.types import QueryRequest
+from ragops.generation.llm import MockLLMClient
 from ragops.storage.repositories import CompanyRepository
 from ragops.tools.web_extractor import CompanyWebExtractor
 
@@ -23,7 +24,7 @@ def test_rag_pipeline_answers_company_locations_query():
         extractor = CompanyWebExtractor()
         extractor.embed_company_profile(profile)
 
-        pipeline = RAGPipeline()
+        pipeline = RAGPipeline(llm_client=MockLLMClient())
         response = pipeline.query(QueryRequest(query="company all locations"))
 
         ans = response.answer.lower()
